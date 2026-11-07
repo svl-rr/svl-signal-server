@@ -1,10 +1,16 @@
 
 import json
+import re
 import urllib.request
 import urllib.parse
 import logging
 
 from enums import *
+
+# JMRI names LCC turnouts by their DCC accessory events: NT<thrown event>;<closed event>.
+LCC_ACCESSORY_TURNOUT_NAME = re.compile(
+	r'^NT01\.?01\.?02\.?00\.?00\.?FF\.?([0-9A-F]{2})\.?([0-9A-F]{2});', re.IGNORECASE)
+LCC_ACCESSORY_ADDR_OFFSET = 3
 
 SIGNAL_ENUM_TO_JMRI_ASPECT = {
 	SIGNAL_CLEAR: 'Clear',
@@ -35,6 +41,14 @@ HEAD_ENUM_TO_JMRI_NUMBER = {
 	HEAD_FLASHING_RED: 2,
 	HEAD_DARK: 0,
 }
+
+def GetDccTurnoutName(jmri_name):
+	"""Returns the NT<DCC address> name for an LCC accessory turnout, else jmri_name."""
+	match = LCC_ACCESSORY_TURNOUT_NAME.match(jmri_name)
+	if not match:
+		return jmri_name
+	thrown_event_offset = int(match.group(1) + match.group(2), 16)
+	return 'NT%d' % (thrown_event_offset // 2 - LCC_ACCESSORY_ADDR_OFFSET)
 
 class JMRI(object):
 	def __init__(self, jmri_server_address):
@@ -75,7 +89,8 @@ class JMRI(object):
 				#	'Turnout %s had unknown json state value %s', name, state)
 				turnout_state = TURNOUT_UNKNOWN
 			turnout_states[name] = turnout_state
-		logging.debug('Fetched data for %d turnouts', len(turnout_states))
+			turnout_states[GetDccTurnoutName(name)] = turnout_state
+		logging.debug('Fetched data for %d turnouts', len(turnout_data_json))
 		return turnout_states
 
 	def GetCurrentSensorData(self):
@@ -114,10 +129,15 @@ class JMRI(object):
 		logging.debug('Fetched %d memory values', len(memory_states))
 		return memory_states
 
-	def SetTriLightSignalHeadAppearance(self, head_name, unused_address, appearance):
+	def SetTriLightSignalHeadAppearance(self, head_name, head_address, appearance):
 		jmri_number = HEAD_ENUM_TO_JMRI_NUMBER.get(appearance, -1)
 		if jmri_number == -1:
 			raise RuntimeError('Appearance %s invalid' % appearance)
+		# Address 0 means the mast has no JMRI signal head (e.g. the Mt Marvell
+		# semaphores, which Logix drives from their memory variables).
+		if not head_address:
+			logging.debug('Mast head %s has no JMRI signal head', head_name)
+			return
 		path = '/json/signalHead/' + head_name
 		url = urllib.parse.urljoin(self._jmri_server_address, path)
 
