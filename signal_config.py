@@ -33,7 +33,8 @@ def _GetNextMostPermissiveAspect(aspect):
 
 
 def _DispatchSignalingMode(context):
-    return context.memory_vars.get(SVL_DISPATCH_SIGNAL_CONTROL_MEMORY_VAR_NAME).lower() == 'yes'
+    val = context.memory_vars.get(SVL_DISPATCH_SIGNAL_CONTROL_MEMORY_VAR_NAME)
+    return bool(val and str(val).lower() == 'yes')
 
 def _GetDispatchVarContent(context, var_name):
     """Returns (direction_in_var, reason)"""
@@ -87,10 +88,6 @@ class SignalMast(object):
 
     def HasRouteDispatchConfigs(self):
         return True
-        for route in self._routes:
-            if route._dispatch_config:
-                return True
-        return False
 
     def _SetJMRIMemoryVariable(self, jmri, head_name, appearance):
         var_name = ('IMsignalhead_' + head_name).upper()
@@ -121,7 +118,7 @@ class SignalMast(object):
         aspect, reason = generated_aspects[0]
         return aspect, reason
 
-    def PutAspect(self, context, layout_handle):
+    def PutAspect(self, context, layout_handle, jmri_for_mem=None):
         """Enacts the will of this SignalMast."""
         raise NotImplementedError
 
@@ -137,6 +134,7 @@ class SingleHeadCPLMast(SignalMast):
     def PostToOpenlcb(self):
         return True
 
+    @classmethod
     def GetAppearance(cls, aspect):
         if aspect in [SIGNAL_RESTRICTING, SIGNAL_DIVERGING_RESTRICTING]:
             return HEAD_LUNAR
@@ -150,7 +148,7 @@ class SingleHeadCPLMast(SignalMast):
 
         # Turn off all the other lights and set the light we want.
         # Only one color will be lit at a time (same as tri-light single-head).
-        is_flashing = appearance.startswith('FLASHING')
+        is_flashing = appearance.startswith('HEAD_FLASHING_')
         color_name_to_addr = {
             'RED': self._red_address,
             'YELLOW': self._yellow_address,
@@ -158,7 +156,6 @@ class SingleHeadCPLMast(SignalMast):
             'LUNAR': self._lunar_address,
         }
 
-        address_of_only_color = None
         for color_name, address in color_name_to_addr.items():
             if color_name in appearance:
                 layout_handle.SetLampAppearance(address, "FLASHING" if is_flashing else "ON")
@@ -182,6 +179,7 @@ class SingleHeadTriLightMast(SignalMast):
         # Check if head address looks like an event id.
         return len(str(self._head_address)) > 7
 
+    @classmethod
     @classmethod
     def GetAppearance(cls, aspect):
         # A 1-head mast on a diverging route is not great.
@@ -239,7 +237,7 @@ class DoubleHeadTriLightMast(SignalMast):
             raise AttributeError('In %s: upper head and lower head must neither or both be event IDs' % self._mast_name)
         return upper_head_looks_eventy 
 
-    def PutAspect(self, context, layout_handle, jmri_for_mem):
+    def PutAspect(self, context, layout_handle, jmri_for_mem=None):
         aspect, reason = self.GetIntendedAspect(context)
         upper_appearance = lower_appearance = HEAD_RED
         if 'DIVERGING' in aspect:
@@ -441,7 +439,7 @@ def ParseRoute(route_name, route_config):
                 'closed': TURNOUT_CLOSED,
             }.get(raw_state)
             if not state:
-                raise AttributeError('Invalid turnout state %s', raw_state)
+                raise AttributeError('Invalid turnout state %s' % raw_state)
             logging.debug('  Parsed turnout requrement %s %s',
                          turnout_name, state)
             route.AddRequirement(TurnoutRequirement(turnout_name, state))
@@ -453,7 +451,7 @@ def ParseRoute(route_name, route_config):
                 False: SENSOR_INACTIVE,
             }.get(raw_state)
             if not state:
-                raise AttributeError('Invalid sensor state %s', raw_state)
+                raise AttributeError('Invalid sensor state %s' % raw_state)
             is_permissive = requirement.get('permissive', False)
             logging.debug('  Parsed sensor requirement %s %s (permissive=%s)',
                          sensor_name, state, is_permissive)
@@ -514,7 +512,7 @@ def LoadConfig(config_file_path):
         del configuration['routes']
 
         if configuration.keys():
-            raise AttributeError('Unknown configuration items: %s', configuration.keys())
+            raise AttributeError('Unknown configuration items: %s' % list(configuration.keys()))
 
         signal_entries[mast_name] = signal
     return signal_entries
