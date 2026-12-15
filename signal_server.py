@@ -10,6 +10,7 @@ import time
 import prettytable
 from lxml import etree
 import socket
+import select
 from threading import Thread, RLock
 from selenium import webdriver
 import sys
@@ -107,32 +108,80 @@ def OutputXML():
         elif type(mast) == signal_config.SingleHeadTriLightMast:
             signalheads.append(_SignalHeadTree(mast._head_address, mast._mast_name))
 
-    print(etree.tostring(signalheads, pretty_print=True))
+    print(etree.tostring(signalheads, pretty_print=True, encoding='unicode'))
+
+
+_MTI_DESCRIPTIONS = {
+    0x100: 'Initialization Complete (Full)',
+    0x101: 'Initialization Complete (Simple)',
+
+    0x488: 'Verify NodeID (Addressed)',
+    0x490: 'Verify NodeID (Global)',
+
+    0x170: 'Verified NodeID (Full)',
+    0x171: 'Verified NodeID (Simple)',
+
+    0x068: 'Optional Interaction Rejected',
+
+    0x0a8: 'Terminate due to Error',
+
+    0x4a4: 'Consumer Range Identified',
+    0x4c4: 'Consumer Identified and State=Valid',
+    0x4c5: 'Consumer Identified and State=Invalid',
+    0x4c7: 'Consumer Identified and State=Unknown',
+
+    0x524: 'Producer Range Identified',
+    0x544: 'Producer Identified and State=Valid',
+    0x545: 'Producer Identified and State=Invalid',
+    0x547: 'Producer Identified and State=Unknown',
+
+    0x5b4: 'P/C Event Report',
+
+    0x668: 'Protocol Support Reply',
+    0x828: 'Protocol Support Inquiry',
+
+    0x8f4: 'Identify Consumer',
+    0x914: 'Identify Producer',
+
+    0xa08: 'SNIP Reply',
+    0xde8: 'SNIP Request',
+}
+_INIT_COMPLETE_MTIS = (0x100, 0x101)
 
 
 class OpenlcbLayoutHandle(object):
     def __init__(self, openlcb_network):
         self._network = openlcb_network
         self._s_lock = RLock()
+        self._cache_lock = RLock()
         self._s = None
-        self._InitSocket()
+        self._rcv_data = ''
         # {mast_name -> (first_eventid, appearance)}
-        self._cache = {}
+        self._trilight_cache = {}
+        # {lamp_first_eventid -> appearance}
+        self._lamp_cache = {}
         self._last_broadcast_time = time.time()
+        self._InitSocket()
         self._recv_thread = Thread(target=self._CheckForIncomingLCCData)
         self._recv_thread.daemon = True
         self._recv_thread.start()
-        self._rcv_data = ''
 
     def _InitSocket(self):
         logging.info('Initializing OpenLCB Hub socket')
-        try:
-            if self._s: del self._s
-            self._s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._s.settimeout(1.0)
-            self._s.connect(('localhost', 12021))
-        except:
-            logging.exception("Error initializing OLCB socket")
+        with self._s_lock:
+            if self._s is not None:
+                try:
+                    self._s.close()
+                except Exception:
+                    pass
+                self._s = None
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(1.0)
+                s.connect(('localhost', 12021))
+                self._s = s
+            except Exception:
+                logging.exception("Error initializing OLCB socket")
 
     def _RemoveJunk(self, eventid):
         return (eventid
@@ -143,37 +192,56 @@ class OpenlcbLayoutHandle(object):
     def _CheckForIncomingLCCData(self):
         while True:
             with self._s_lock:
-                try:
-                    logging.debug("Checking for LCC data...")
-                    data = self._s.recv(4096)
-                    logging.debug('got data: "%s"' % data)
-                    self._rcv_data += data
-                except socket.timeout:
-                    pass
-                except:
-                    logging.exception('LCC data check failed')
+                sock = self._s
+            if sock is None:
+                time.sleep(1)
+                self._InitSocket()
+                continue
 
-                while True:
-                    self._rcv_data = self._rcv_data.lstrip()
-                    logging.debug('In recv queue: "%s"', self._rcv_data)
-                    semicolon_idx = self._rcv_data.find(';')
-                    if semicolon_idx == -1:
-                        logging.debug('Recv buffer does not contain an end of frame')
-                        break
-                    if not self._rcv_data.startswith(':X'):
-                        # chop off invalid prefix data
-                        self._rcv_data = self._rcv_data[semicolon_idx + 1:]
-                        continue
-                    packet = self._rcv_data[:semicolon_idx]
-                    self._ProcessCANPacket(packet)
+            try:
+                logging.debug("Checking for LCC data...")
+                readable, _, _ = select.select([sock], [], [], 1.0)
+                if not readable:
+                    continue
+                data = sock.recv(4096)
+                if not data:
+                    logging.warning('OpenLCB Hub socket closed by peer; reconnecting')
+                    with self._s_lock:
+                        if self._s is sock:
+                            self._InitSocket()
+                    time.sleep(1)
+                    continue
+                logging.debug('got data: "%s"', data)
+                self._rcv_data += data.decode('ascii', errors='replace')
+            except Exception:
+                logging.exception('LCC data check failed')
+                with self._s_lock:
+                    if self._s is sock:
+                        self._InitSocket()
+                time.sleep(1)
+                continue
+
+            while True:
+                self._rcv_data = self._rcv_data.lstrip()
+                logging.debug('In recv queue: "%s"', self._rcv_data)
+                semicolon_idx = self._rcv_data.find(';')
+                if semicolon_idx == -1:
+                    logging.debug('Recv buffer does not contain an end of frame')
+                    break
+                if not self._rcv_data.startswith(':X'):
+                    # chop off invalid prefix data
                     self._rcv_data = self._rcv_data[semicolon_idx + 1:]
-
-            time.sleep(1)
+                    continue
+                packet = self._rcv_data[:semicolon_idx]
+                self._ProcessCANPacket(packet)
+                self._rcv_data = self._rcv_data[semicolon_idx + 1:]
 
     def _ProcessCANPacket(self, packet):
         logging.debug('processing packet: "%s"', packet)
-        # Chop off ":X" and ";" garbage.
-        packet = packet[2:-1]
+        if packet.startswith(':X'):
+            packet = packet[2:]
+        if packet.endswith(';'):
+            packet = packet[:-1]
         logging.debug('Full packet: "%s"', packet)
         packet_parts = packet.split('N')
         if len(packet_parts) != 2:
@@ -181,21 +249,23 @@ class OpenlcbLayoutHandle(object):
             return
         header, data = packet_parts
         logging.debug('Header: "%s" Data: "%s"', header, data)
-        header_bin = bin(int(header, 16))[2:]
-        logging.debug('Header binary: %s', header_bin)
-        logging.debug('Header hex: %s', hex(int(header_bin, 2)))
-        if len(header_bin) != 29:
-            logging.error('Ignoring invalid-len header')
+        try:
+            header_int = int(header, 16)
+        except ValueError:
+            logging.error('Ignoring non-hex header')
             return
-        if header_bin[1] != '1':
+        if not (0 <= header_int <= 0x1FFFFFFF):
+            logging.error('Ignoring out-of-range header')
+            return
+        if ((header_int >> 27) & 0x1) != 1:
             logging.debug('Ignoring non-openlcb frame')
             return
-        hdr_frame_type = int(header_bin[2:5], 2)
+        hdr_frame_type = (header_int >> 24) & 0x7
         logging.debug('Frame type: %s', hdr_frame_type)
-        if hdr_frame_type in [2, 3, 4, 5]:
+        if hdr_frame_type in (2, 3, 4, 5):
             logging.debug('Ignoring datagram frame (type %s)', hdr_frame_type)
             return
-        elif hdr_frame_type in [0, 6]:
+        elif hdr_frame_type in (0, 6):
             logging.debug('Ignoring reserved frame (type %s)', hdr_frame_type)
             return
         elif hdr_frame_type == 7:
@@ -204,49 +274,12 @@ class OpenlcbLayoutHandle(object):
         elif hdr_frame_type != 1:
             logging.debug('Ignoring unknown frame (type %s)', hdr_frame_type)
             return
-        can_mti_bin = header_bin[5:17]
-        logging.debug("binary mti: %s", can_mti_bin)
-        can_mti = hex(int(header_bin[5:17], 2))
+        can_mti = (header_int >> 12) & 0xFFF
+        logging.debug("mti: 0x%x", can_mti)
 
-        mti_descriptions = {
-            '0x100': 'Initialization Complete (Full)',
-            '0x101': 'Initialization Complete (Simple)',
-
-            '0x488': 'Verify NodeID (Addressed)',
-            '0x490': 'Verify NodeID (Global)',
-
-            '0x170': 'Verified NodeID (Full)',
-            '0x171': 'Verified NodeID (Simple)',
-
-            '0x68': 'Optional Interaction Rejected',
-
-            '0xa8': 'Terminate due to Error',
-
-            '0x4a4': 'Consumer Range Identified',
-            '0x4c4': 'Consumer Identified and State=Valid',
-            '0x4c5': 'Consumer Identified and State=Invalid',
-            '0x4c7': 'Consumer Identified and State=Unknown',
-
-            '0x524': 'Producer Range Identified',
-            '0x544': 'Producer Identified and State=Valid',
-            '0x545': 'Producer Identified and State=Invalid',
-            '0x547': 'Producer Identified and State=Unknown',
-
-            '0x5b4': 'P/C Event Report',
-
-            '0x668': 'Protocol Support Reply',
-            '0x828': 'Protocol Support Inquiry',
-
-            '0x8f4': 'Identify Consumer',
-            '0x914': 'Identify Producer',
-
-            '0xa08': 'SNIP Reply',
-            '0xde8': 'SNIP Request',
-        }
-
-        description = mti_descriptions.get(can_mti, 'Unknown Packet with MTI %s' % can_mti)
+        description = _MTI_DESCRIPTIONS.get(can_mti, 'Unknown Packet with MTI 0x%x' % can_mti)
         logging.info('Processing incoming packet (%s)', description)
-        if can_mti not in ['0x100', '0x101']:
+        if can_mti not in _INIT_COMPLETE_MTIS:
             return
 
         logging.info('Broadcasting cache!')
@@ -254,9 +287,10 @@ class OpenlcbLayoutHandle(object):
 
     def SetTriLightSignalHeadAppearance(self, mast_name, head_first_eventid, appearance, ignore_cache=False):
         if not ignore_cache:
-            if self._cache.get(mast_name) == (head_first_eventid, appearance):
-                logging.debug('  Aspect of %s is already %s', mast_name, appearance)
-                return
+            with self._cache_lock:
+                if self._trilight_cache.get(mast_name) == (head_first_eventid, appearance):
+                    logging.debug('  Aspect of %s is already %s', mast_name, appearance)
+                    return
         event_offset = {
             HEAD_GREEN: 0,
             HEAD_YELLOW: 1,
@@ -280,15 +314,17 @@ class OpenlcbLayoutHandle(object):
         can_frame = ':X195B46ADN{};\n'.format(
             self._RemoveJunk(appearance_eventid))
         self._Send(can_frame)
-        self._cache[mast_name] = (head_first_eventid, appearance)
+        with self._cache_lock:
+            self._trilight_cache[mast_name] = (head_first_eventid, appearance)
 
     def SetLampAppearance(self, lamp_first_eventid, appearance, ignore_cache=False):
         assert appearance in ["ON", "FLASHING", "OFF"]
 
         if not ignore_cache:
-            if self._cache.get(lamp_first_eventid) == appearance:
-                logging.debug('  Appearance of lamp at address %s is already %s', lamp_first_eventid, appearance)
-                return
+            with self._cache_lock:
+                if self._lamp_cache.get(lamp_first_eventid) == appearance:
+                    logging.debug('  Appearance of lamp at address %s is already %s', lamp_first_eventid, appearance)
+                    return
 
         logging.debug('CPL Appearance')
         event_offset = {
@@ -310,23 +346,32 @@ class OpenlcbLayoutHandle(object):
         can_frame = ':X195B46ADN{};\n'.format(
             self._RemoveJunk(appearance_eventid))
         self._Send(can_frame)
-        self._cache[lamp_first_eventid] = appearance
+        with self._cache_lock:
+            self._lamp_cache[lamp_first_eventid] = appearance
 
     def _Send(self, frame):
         with self._s_lock:
+            if self._s is None:
+                self._InitSocket()
+            if self._s is None:
+                logging.error('Cannot send LCC CAN packet; socket not connected')
+                return
             logging.info('  Sending LCC CAN packet %s', frame)
             try:
-                err = self._s.sendall(frame.encode())
+                self._s.sendall(frame.encode('ascii'))
             except Exception as e:
-                err = e
-            if err is not None:
-                logging.exception('Send to socket failed', err)
+                logging.exception('Send to socket failed: %s', e)
                 self._InitSocket()
 
     def _BroadcastCache(self):
         logging.info('Time to rebroadcast LCC cache')
-        for mast_name, (first_eventid, appearance) in self._cache.items():
+        with self._cache_lock:
+            trilight_items = list(self._trilight_cache.items())
+            lamp_items = list(self._lamp_cache.items())
+        for mast_name, (first_eventid, appearance) in trilight_items:
             self.SetTriLightSignalHeadAppearance(mast_name, first_eventid, appearance, ignore_cache=True)
+        for lamp_first_eventid, appearance in lamp_items:
+            self.SetLampAppearance(lamp_first_eventid, appearance, ignore_cache=True)
 
 
 def _DetermineMastTypeAndHeads(mast, summary):
@@ -508,7 +553,7 @@ def ScrapePanels(interval_sec):
         driver.implicitly_wait(3)
         driver.get(USER_PANELS)
         urls = set()
-        for link in driver.find_elements_by_tag_name('a'):
+        for link in driver.find_elements('tag name', 'a'):
             target = link.get_attribute('xlink:href')
             if '.svg' not in target:
                 continue
@@ -542,15 +587,18 @@ def ScrapePanels(interval_sec):
 
 def Scrape(url):
     driver = webdriver.Safari(quiet=True, keep_alive=False)
-    driver.get(url)
-    time.sleep(2)
+    try:
+        driver.get(url)
+        time.sleep(2)
+    finally:
+        driver.quit()
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--fake_jmri', type=bool, default=False)
-    parser.add_argument('--pretty', type=bool, default=False)
-    parser.add_argument('--output_xml', type=bool, default=False)
+    parser.add_argument('--fake_jmri', action='store_true')
+    parser.add_argument('--pretty', action='store_true')
+    parser.add_argument('--output_xml', action='store_true')
     parser.add_argument('--scrape_panel_interval_sec', type=int, default=20)
     parser.add_argument(
         '--status_port', type=int, default=0,
