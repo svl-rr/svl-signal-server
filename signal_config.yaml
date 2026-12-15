@@ -1053,7 +1053,7 @@ mtmarvell_to_loop:
       - turnout: NT329
         state: thrown
       - sensor: LoopInner
-      permissive: true
+        permissive: true
       next_signal: loop_front_to_kaos
       dispatch_control:
         memory_var: IMBA448  # inner loop upper half
@@ -1064,7 +1064,7 @@ mtmarvell_to_loop:
       - turnout: NT329
         state: closed
       - sensor: LoopOuter
-      permissive: true
+        permissive: true
       is_diverging: true
       next_signal: loop_rear_to_kaos
       dispatch_control:

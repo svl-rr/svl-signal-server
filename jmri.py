@@ -213,6 +213,6 @@ class FakeJMRI(JMRI):
 	def _GetJsonData(self, url_path):
 		raise NotImplementedError
 
-	def _PostToJMRI(self, url, json_data):
+	def _PostToJMRI(self, url, json_data, create_on_404=False):
 		return True
 
