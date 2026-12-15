@@ -180,7 +180,6 @@ class SingleHeadTriLightMast(SignalMast):
         return len(str(self._head_address)) > 7
 
     @classmethod
-    @classmethod
     def GetAppearance(cls, aspect):
         # A 1-head mast on a diverging route is not great.
         if '_DIVERGING_' in aspect:
